@@ -10,9 +10,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/types.h>
-#include <openssl/evp.h> 
-#include <openssl/err.h>
-#include <openssl/rand.h>
+#include <zlib.h>
 
 #define TEMP_DIR_PREFIX "tmp_test_"
 #define ARCHIVE_EXT ".k88"
@@ -140,6 +138,13 @@ static void cleanup_all(void) {
     remove_directory_recursively(TEMP_DIR_PREFIX "corrupted");
     remove_directory_recursively(TEMP_DIR_PREFIX "corrupted_out");
     unlink(TEMP_DIR_PREFIX "corrupted" ARCHIVE_EXT);
+
+    remove_directory_recursively(TEMP_DIR_PREFIX "unsafe_out");
+    unlink(TEMP_DIR_PREFIX "unsafe" ARCHIVE_EXT);
+
+    remove_directory_recursively(TEMP_DIR_PREFIX "links");
+    remove_directory_recursively(TEMP_DIR_PREFIX "links_out");
+    unlink(TEMP_DIR_PREFIX "links" ARCHIVE_EXT);
 }
 
 
@@ -247,6 +252,86 @@ static int test_corrupted_archive(void) {
     return 0;
 }
 
+static int test_encryption(void) {
+    printf("Test: 6. encryption...\n");
+    const uint8_t secret[] = "the contents of an archive";
+    uint8_t *a = NULL, *b = NULL, *plain = NULL;
+    size_t a_len, b_len, plain_len;
+    int failed = 1;
+
+    if (encrypt_data(secret, sizeof(secret), "right", &a, &a_len) != 0) goto done;
+    if (encrypt_data(secret, sizeof(secret), "right", &b, &b_len) != 0) goto done;
+    if (a_len == b_len && memcmp(a, b, a_len) == 0) goto done;  // a new salt and nonce each time
+
+    if (decrypt_data(a, a_len, "right", &plain, &plain_len) != 0) goto done;
+    if (plain_len != sizeof(secret) || memcmp(plain, secret, plain_len) != 0) goto done;
+    free(plain);
+    plain = NULL;
+
+    if (decrypt_data(a, a_len, "wrong", &plain, &plain_len) == 0 || plain) goto done;
+    for (size_t i = 0; i < a_len; i += 13) {  // a change anywhere must be noticed
+        a[i] ^= 1;
+        if (decrypt_data(a, a_len, "right", &plain, &plain_len) == 0 || plain) goto done;
+        a[i] ^= 1;
+    }
+    if (decrypt_data(a, 10, "right", &plain, &plain_len) == 0) goto done;
+    failed = 0;
+    printf("  ok\n");
+
+done:
+    free(a);
+    free(b);
+    free(plain);
+    return failed;
+}
+
+// An archive with one empty file under the given name, as an attacker would build it.
+static int write_archive_with_name(const char *archive, const char *name) {
+    uint8_t raw[256] = "K88ARC\nF", packed[512];
+    size_t len = 8, name_len = strlen(name);
+    raw[len + 3] = (uint8_t)name_len;
+    memcpy(raw + len + 4, name, name_len);
+    len += 4 + name_len + 8 + 4;
+    uLongf packed_len = sizeof(packed);
+    if (compress(packed, &packed_len, raw, len) != Z_OK) return -1;
+    FILE *f = fopen(archive, "wb");
+    if (!f) return -1;
+    size_t written = fwrite(packed, 1, packed_len, f);
+    fclose(f);
+    return written == packed_len ? 0 : -1;
+}
+
+static int test_unsafe_paths(void) {
+    const char *archive = TEMP_DIR_PREFIX "unsafe" ARCHIVE_EXT;
+    const char *out_dir = TEMP_DIR_PREFIX "unsafe_out";
+    const char *unsafe[] = {"../" TEMP_DIR_PREFIX "escaped", "a/../../" TEMP_DIR_PREFIX "escaped", "/tmp/" TEMP_DIR_PREFIX "escaped"};
+    printf("Test: 7. names that leave the output directory...\n");
+    for (size_t i = 0; i < sizeof(unsafe) / sizeof(*unsafe); i++) {
+        if (write_archive_with_name(archive, unsafe[i]) != 0) return 1;
+        if (extract_file(archive, out_dir) == 0) return 1;
+        if (access(TEMP_DIR_PREFIX "escaped", F_OK) == 0 || access("/tmp/" TEMP_DIR_PREFIX "escaped", F_OK) == 0) return 1;
+    }
+    // The same archive with an ordinary name does open, even with dots in it
+    if (write_archive_with_name(archive, "..notes..txt") != 0) return 1;
+    if (extract_file(archive, out_dir) != 0) return 1;
+    if (access(TEMP_DIR_PREFIX "unsafe_out/..notes..txt", F_OK) != 0) return 1;
+    printf("  ok\n");
+    return 0;
+}
+
+static int test_links_are_skipped(void) {
+    printf("Test: 8. a link to its own directory...\n");
+    const char *in_dir = TEMP_DIR_PREFIX "links", *out_dir = TEMP_DIR_PREFIX "links_out";
+    const char *archive = TEMP_DIR_PREFIX "links" ARCHIVE_EXT;
+    ensure_dir(in_dir);
+    if (write_file(TEMP_DIR_PREFIX "links/a.txt", "a\n") != 0) return 1;
+    if (symlink(".", TEMP_DIR_PREFIX "links/loop") != 0) return 1;
+    if (compress_file(in_dir, archive) != 0 || extract_file(archive, out_dir) != 0) return 1;
+    if (!file_equals(TEMP_DIR_PREFIX "links/a.txt", TEMP_DIR_PREFIX "links_out/a.txt")) return 1;
+    if (access(TEMP_DIR_PREFIX "links_out/loop", F_OK) == 0) return 1;
+    printf("  ok\n");
+    return 0;
+}
 
 int main(void) {
     int rc = 0;
@@ -259,7 +344,10 @@ int main(void) {
     rc += test_nested_dirs();
     rc += test_empty_dir();
     rc += test_unicode_names();
-    rc += test_corrupted_archive();  
+    rc += test_corrupted_archive();
+    rc += test_encryption();
+    rc += test_unsafe_paths();
+    rc += test_links_are_skipped();
 
     if (rc == 0) printf("\nAll tests passed.\n");
     else printf("\nSome tests failed (rc=%d).\n", rc);

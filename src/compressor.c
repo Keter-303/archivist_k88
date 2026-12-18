@@ -1,3 +1,5 @@
+#define _XOPEN_SOURCE 700
+
 #include "../include/k88_api.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,9 +60,10 @@ static int add_file_entry(FILE *archive, const char *relpath, const char *fullpa
     return 0;
 }
 
-static int add_path_recursive(FILE *archive, const char *base_dir, const char *path, const char *relbase) {
+static int add_path_recursive(FILE *archive, const char *path, const char *relbase) {
     struct stat st;
-    if (stat(path, &st) != 0) return -1;
+    // lstat: following a link could leave the directory or go round in circles
+    if (lstat(path, &st) != 0) return -1;
 
     if (S_ISDIR(st.st_mode)) {
         unsigned char type = 'D';
@@ -83,24 +86,27 @@ static int add_path_recursive(FILE *archive, const char *base_dir, const char *p
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
             char child_full[MY_PATH_MAX];
             char child_rel[MY_PATH_MAX];
-            snprintf(child_full, MY_PATH_MAX, "%s/%s", path, e->d_name);
-            if (strlen(relbase) == 0) snprintf(child_rel, MY_PATH_MAX, "%s", e->d_name);
-            else snprintf(child_rel, MY_PATH_MAX, "%s/%s", relbase, e->d_name);
-            if (add_path_recursive(archive, base_dir, child_full, child_rel) != 0) { closedir(d); return -1; }
+            int full_len = snprintf(child_full, MY_PATH_MAX, "%s/%s", path, e->d_name);
+            int rel_length = snprintf(child_rel, MY_PATH_MAX, "%s%s%s", relbase, *relbase ? "/" : "", e->d_name);
+            if (full_len >= MY_PATH_MAX || rel_length >= MY_PATH_MAX
+                || add_path_recursive(archive, child_full, child_rel) != 0) {
+                closedir(d);
+                return -1;
+            }
         }
         closedir(d);
         return 0;
     } else if (S_ISREG(st.st_mode)) {
         return add_file_entry(archive, relbase, path);
     }
+    fprintf(stderr, "Skipped, not a regular file: %s\n", path);
     return 0;
 }
 
 int compress_file(const char *input_path, const char *output_path) {
-    char tmpl[64];
-    snprintf(tmpl, sizeof(tmpl), "/tmp/k88arc_%d.tmp", (int)getpid());
-    FILE *archive = fopen(tmpl, "wb");
-    if (!archive) { perror("fopen tmp"); return -1; }
+    char tmpl[MY_PATH_MAX];
+    FILE *archive = open_temp_file(tmpl, sizeof(tmpl));
+    if (!archive) return -1;
 
     if (write_all(archive, K88_MAGIC, strlen(K88_MAGIC)) != 0) { fclose(archive); unlink(tmpl); return -1; }
 
@@ -108,7 +114,7 @@ int compress_file(const char *input_path, const char *output_path) {
     if (stat(input_path, &st) != 0) { perror("stat"); fclose(archive); unlink(tmpl); return -1; }
 
     if (S_ISDIR(st.st_mode)) {
-        if (add_path_recursive(archive, input_path, input_path, "") != 0) { fclose(archive); unlink(tmpl); return -1; }
+        if (add_path_recursive(archive, input_path, "") != 0) { fclose(archive); unlink(tmpl); return -1; }
     } else if (S_ISREG(st.st_mode)) {
         const char *base = strrchr(input_path, '/');
         if (base) base++;
@@ -118,8 +124,7 @@ int compress_file(const char *input_path, const char *output_path) {
         fclose(archive); unlink(tmpl); return -1;
     }
 
-    fflush(archive);
-    fclose(archive);
+    if (fclose(archive) != 0) { perror("write temp archive"); unlink(tmpl); return -1; }
 
     FILE *in_fp = fopen(tmpl, "rb");
     if (!in_fp) { perror("fopen temp archive"); unlink(tmpl); return -1; }
@@ -150,15 +155,13 @@ int compress_file(const char *input_path, const char *output_path) {
         } while (strm.avail_out == 0);
     } while (flush != Z_FINISH);
 
-    if (result != Z_STREAM_END) result = -1;
-    deflateEnd(&strm);
-
 cleanup:
+    deflateEnd(&strm);
     fclose(in_fp);
-    fclose(out_fp);
+    if (fclose(out_fp) != 0) result = -1;
     unlink(tmpl);
 
-    if (result != Z_OK && result != Z_STREAM_END && result != 0) {
+    if (result != Z_STREAM_END) {
         fprintf(stderr, "ZLIB compression error: %d\n", result);
         return -1;
     }

@@ -1,41 +1,61 @@
+#define _XOPEN_SOURCE 700
+
 #include "../include/k88_api.h"
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
 #include <stdbool.h>
-#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+#include <openssl/crypto.h>
 
 #define MAX_PATH_LEN 4096
+#define MAX_PASSWORD 1024
 
-static bool parse_secure_args(int argc, char *argv[], const char **password_out) {
-    for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--secure") == 0) {
-            if (i + 1 < argc) {
-                *password_out = argv[i + 1];
-                return true;
-            } else {
-                fprintf(stderr, "Error: option -s requires a PASSWORD.\n");
-                return false;
-            }
-        }
-    }
-    return false;
-}
-
-void print_help(const char *program_name) {
-    printf("Usage: %s [OPTION] [INPUT_FILE] [-s PASSWORD]\n\n", program_name);
-    printf("Options:\n");
-    printf("  --compress, -c       Compress file/directory (Output: INPUT_FILE.k88)\n");
-    printf("  --extract, -e        Extract archive (INPUT_FILE must be *.k88)\n");
-    printf("  -s, --secure         Use for encryption/decryption. Specify after INPUT_FILE.\n");
-    printf("  --help, -h           Show this help\n\n");
+static void print_help(const char *program_name) {
+    printf("Usage: %s OPTION INPUT [-s]\n\n", program_name);
+    printf("  -c, --compress   Compress a file or a directory into INPUT.k88\n");
+    printf("  -e, --extract    Extract INPUT, which must end with .k88\n");
+    printf("  -s, --secure     Encrypt or decrypt; asks for the password\n");
+    printf("  -h, --help       Show this help\n\n");
     printf("Examples:\n");
-    printf("  %s -c my_files -s secretkey\n", program_name);
-    printf("  %s -e my_files.k88 -s secretkey\n", program_name);
+    printf("  %s -c my_files -s\n", program_name);
+    printf("  %s -e my_files.k88 -s\n", program_name);
 }
 
-char *generate_path_name(const char *input_path, bool is_compress) {
+// Reads a line without showing it. The password is not an argument on purpose: arguments stay
+// in the shell history and other users see them in the list of processes.
+static bool read_password(const char *prompt, char *password) {
+    struct termios old, hidden;
+    bool terminal = tcgetattr(STDIN_FILENO, &old) == 0;
+    if (terminal) {
+        fputs(prompt, stderr);
+        hidden = old;
+        hidden.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
+    }
+    bool ok = fgets(password, MAX_PASSWORD, stdin) != NULL;
+    if (terminal) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+        fputc('\n', stderr);
+    }
+    if (ok) password[strcspn(password, "\r\n")] = '\0';
+    if (!ok || !*password) { fprintf(stderr, "Error: no password given.\n"); return false; }
+    return true;
+}
+
+static bool read_new_password(char *password) {
+    if (!read_password("Password: ", password)) return false;
+    if (!isatty(STDIN_FILENO)) return true;
+    char again[MAX_PASSWORD];
+    bool same = read_password("Repeat the password: ", again) && strcmp(password, again) == 0;
+    OPENSSL_cleanse(again, sizeof(again));
+    if (!same) fprintf(stderr, "Error: the passwords do not match.\n");
+    return same;
+}
+
+static char *generate_path_name(const char *input_path, bool is_compress) {
     char *new_path = (char *)malloc(MAX_PATH_LEN);
     if (new_path == NULL) {
         perror("Memory allocation error");
@@ -43,7 +63,10 @@ char *generate_path_name(const char *input_path, bool is_compress) {
     }
 
     if (is_compress) {
-        snprintf(new_path, MAX_PATH_LEN, "%s.k88", input_path);
+        // "photos/" must become "photos.k88", not a hidden file inside the directory
+        size_t len = strlen(input_path);
+        while (len > 1 && input_path[len - 1] == '/') len--;
+        snprintf(new_path, MAX_PATH_LEN, "%.*s.k88", (int)len, input_path);
     } else {
         size_t len = strlen(input_path);
         const char *ext = ".k88";
@@ -58,7 +81,7 @@ char *generate_path_name(const char *input_path, bool is_compress) {
     return new_path;
 }
 
-char *get_unique_output_path(const char *base_path) {
+static char *get_unique_output_path(const char *base_path) {
     char *final_path = (char *)malloc(MAX_PATH_LEN);
     if (!final_path) {
         perror("malloc error");
@@ -101,167 +124,76 @@ char *get_unique_output_path(const char *base_path) {
     return NULL;
 }
 
+static int do_compress(const char *input, const char *password) {
+    char *archive_path = generate_path_name(input, true);
+    if (!archive_path) return -1;
+
+    int result;
+    if (password) {
+        // The unencrypted archive exists only as a private temporary file
+        char plain[MY_PATH_MAX];
+        FILE *tmp = open_temp_file(plain, sizeof(plain));
+        result = tmp ? 0 : -1;
+        if (tmp) {
+            fclose(tmp);
+            result = compress_file(input, plain);
+            if (result == 0) result = encrypt_file_openssl(plain, archive_path, password);
+            unlink(plain);
+        }
+    } else {
+        result = compress_file(input, archive_path);
+    }
+    if (result == 0) printf("Saved: %s%s\n", archive_path, password ? " (encrypted)" : "");
+    free(archive_path);
+    return result;
+}
+
+static int do_extract(const char *input, const char *password) {
+    size_t len = strlen(input);
+    if (len <= 4 || strcmp(input + len - 4, ".k88") != 0) {
+        fprintf(stderr, "Error: '%s' must have the extension .k88.\n", input);
+        return -1;
+    }
+    char plain[MY_PATH_MAX];
+    const char *archive = input;
+    if (password) {
+        FILE *tmp = open_temp_file(plain, sizeof(plain));
+        if (!tmp) return -1;
+        fclose(tmp);
+        archive = plain;
+    }
+    int result = password ? decrypt_file_openssl(input, plain, password) : 0;
+    if (result == 0) {
+        char *base = generate_path_name(input, false);
+        char *output = base ? get_unique_output_path(base) : NULL;
+        result = output ? extract_file(archive, output) : -1;
+        if (result == 0) printf("Extracted to: %s\n", output);
+        free(base);
+        free(output);
+    }
+    if (password) unlink(plain);
+    return result;
+}
+
 int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        fprintf(stderr, "Error: no arguments provided.\n");
+    if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        print_help(argv[0]);
+        return 0;
+    }
+    bool compress = argc >= 2 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "--compress") == 0);
+    bool extract = argc >= 2 && (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--extract") == 0);
+    bool secure = argc == 4 && (strcmp(argv[3], "-s") == 0 || strcmp(argv[3], "--secure") == 0);
+    if ((!compress && !extract) || (argc != 3 && !secure)) {
         print_help(argv[0]);
         return 1;
     }
 
-    const char *option = argv[1];
-    int result = 0;
+    char password[MAX_PASSWORD] = "";
+    if (secure && !(compress ? read_new_password(password) : read_password("Password: ", password))) return 1;
 
-    const char *password = NULL;
-
-    if (strcmp(option, "--help") == 0 || strcmp(option, "-h") == 0) {
-        print_help(argv[0]);
-        return 0;
-    }
-
-    if (strcmp(option, "--compress") == 0 || strcmp(option, "-c") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Error: --compress requires INPUT_FILE.\n");
-            return 1;
-        }
-        const char *input_file = argv[2];
-
-        bool secure_mode = parse_secure_args(argc, argv, &password);
-
-        if (secure_mode && password == NULL) return 1;
-
-        char *archive_path = generate_path_name(input_file, true);
-        if (!archive_path) return 1;
-
-        printf("Compressing '%s' -> '%s'...\n", input_file, archive_path);
-
-        result = compress_file(input_file, archive_path);
-
-        if (result != 0) {
-            fprintf(stderr, "Error: failed to compress file.\n");
-            free(archive_path);
-            return 1;
-        }
-
-        printf("File compressed successfully.\n");
-
-        if (secure_mode) {
-            char *encrypted_path = (char *)malloc(MAX_PATH_LEN);
-            if (!encrypted_path) {
-                perror("malloc error");
-                free(archive_path);
-                return 1;
-            }
-            snprintf(encrypted_path, MAX_PATH_LEN, "%s.enc", archive_path);
-
-            printf("Encrypting '%s' with password '%s' -> temporary file...\n", archive_path, password);
-
-            result = encrypt_file_openssl(archive_path, encrypted_path, password);
-
-            if (result != 0) {
-                fprintf(stderr, "Error: failed to encrypt archive.\n");
-                free(encrypted_path);
-                free(archive_path);
-                return 1;
-            }
-
-            if (unlink(archive_path) != 0) {
-                perror("Warning: failed to remove unencrypted archive");
-            }
-
-            if (rename(encrypted_path, archive_path) != 0) {
-                perror("Error: failed to rename encrypted file");
-                result = 1;
-            } else {
-                printf("Archive encrypted and saved as '%s'.\n", archive_path);
-            }
-
-            free(encrypted_path);
-        }
-
-        free(archive_path);
-        return result;
-    }
-
-    if (strcmp(option, "--extract") == 0 || strcmp(option, "-e") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Error: --extract requires INPUT_FILE.\n");
-            return 1;
-        }
-        const char *input_file = argv[2];
-
-        size_t len = strlen(input_file);
-        if (len < 4 || strcmp(input_file + len - 4, ".k88") != 0) {
-            fprintf(stderr, "Error: input file for extraction ('%s') must have extension '.k88'.\n", input_file);
-            return 1;
-        }
-
-        bool secure_mode = parse_secure_args(argc, argv, &password);
-        if (secure_mode && password == NULL) return 1;
-
-        char *temp_archive_path = NULL;
-        const char *input_archive_path = input_file;
-        int cleanup_needed = 0;
-
-        if (secure_mode) {
-            temp_archive_path = (char *)malloc(MAX_PATH_LEN);
-            if (!temp_archive_path) {
-                perror("malloc error");
-                return 1;
-            }
-            snprintf(temp_archive_path, MAX_PATH_LEN, "/tmp/k88arc_dec_%d.tmp", (int)getpid());
-            cleanup_needed = 1;
-
-            printf("Decrypting '%s' with password '%s' -> temporary file...\n", input_file, password);
-
-            result = decrypt_file_openssl(input_file, temp_archive_path, password);
-
-            if (result != 0) {
-                fprintf(stderr, "Error: failed to decrypt archive.\n");
-                goto cleanup_extract;
-            }
-            printf("Archive decrypted successfully.\n");
-            input_archive_path = temp_archive_path;
-        }
-
-        char *base_output_file = generate_path_name(argv[2], false);
-        if (!base_output_file) {
-             result = 1;
-             goto cleanup_extract;
-        }
-
-    char *output_file = get_unique_output_path(base_output_file);
-
-    free(base_output_file);
-        if (!output_file) {
-             result = 1;
-             goto cleanup_extract;
-        }
-
-        printf("Extracting '%s' -> '%s'...\n", input_archive_path, output_file);
-
-        result = extract_file(input_archive_path, output_file);
-
-        if (result == 0) {
-            printf("Archive extracted successfully.\n");
-        } else {
-            fprintf(stderr, "Error: failed to extract archive.\n");
-            result = 1;
-        }
-
-        free(output_file);
-
-    cleanup_extract:
-        if (cleanup_needed) {
-             if (unlink(temp_archive_path) != 0) {
-                 perror("Warning: failed to remove temporary decrypted file");
-             }
-             free(temp_archive_path);
-        }
-
-        return result;
-    }
-
-    fprintf(stderr, "Error: unknown option '%s'\n", option);
-    print_help(argv[0]);
-    return 1;
+    const char *key = secure ? password : NULL;
+    int result = compress ? do_compress(argv[2], key) : do_extract(argv[2], key);
+    OPENSSL_cleanse(password, sizeof(password));
+    if (result != 0) fprintf(stderr, "Error: could not %s '%s'.\n", compress ? "compress" : "extract", argv[2]);
+    return result == 0 ? 0 : 1;
 }

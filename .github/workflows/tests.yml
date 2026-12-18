@@ -1,0 +1,12 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libssl-dev
+      - run: make all test CFLAGS="-O2 -Wall -Wextra -Werror"
+      - run: make clean && make test CFLAGS="-g -O1 -fsanitize=address,undefined"
